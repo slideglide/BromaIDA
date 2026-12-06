@@ -158,7 +158,7 @@ namespace bromaida {
 
             bool const is_class = text.starts_with("class ");
             bool const is_struct = text.starts_with("struct ");
-            // A `class X;` forward declaration doesn't define it, so the Broma class of that name still has to be written
+            // `class X;` alone defines nothing, so the Broma class still needs writing
             bool const forward_only = text.contains(';') && !text.contains('{');
             if ((is_class || is_struct) && !forward_only) {
                 auto name = std::string{read_identifier(lstrip(text.substr(is_class ? 6 : 7)))};

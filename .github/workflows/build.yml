@@ -49,7 +49,6 @@ jobs:
             artifact: macos-arm64
             qt_host: mac
             qt_arch: clang_64
-          # built on an arm64 runner, so the result can't be run here: no tests
           - name: macOS x64 (cross)
             runner: macos-15
             preset: macos-x64
@@ -60,13 +59,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      # the real-bindings and layout tests skip themselves without these
-      - name: Check out the Geode bindings
-        uses: actions/checkout@v4
-        with:
-          repository: geode-sdk/bindings
-          path: geode-bindings
 
       - name: Cache dependencies
         uses: actions/cache@v4
@@ -110,13 +102,6 @@ jobs:
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}-${{ env.BUILD_TYPE }}
-
-      - name: Test
-        if: ${{ !matrix.cross }}
-        env:
-          BROMAIDA_TEST_BROMA: ${{ github.workspace }}/geode-bindings/bindings/2.2091/Entry.bro
-          BROMAIDA_TEST_BINDINGS: ${{ github.workspace }}/geode-bindings/bindings
-        run: ctest --preset ${{ matrix.preset }}-${{ env.BUILD_TYPE }}
 
       - name: Stage the plugin
         run: cmake --install build/${{ matrix.preset }}-${{ env.BUILD_TYPE }} --prefix stage

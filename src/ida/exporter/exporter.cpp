@@ -176,7 +176,7 @@ namespace bromaida::ida {
         options.platform = *binary.platform;
         options.include_return_types = settings.export_return_types;
         options.include_param_names = settings.export_args_names;
-        options.only_template_classes = settings.export_only_template_classes;
+        options.create_missing = settings.export_create_missing;
         options.default_file = file.toPath();
 
         ExportPrompter prompter{

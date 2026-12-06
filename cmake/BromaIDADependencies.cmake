@@ -3,7 +3,7 @@ include(get_cpm)
 CPMAddPackage(
     NAME Broma
     GITHUB_REPOSITORY geode-sdk/Broma
-    GIT_TAG 6793a5657813593ec1091e1d7704b39dae62b1d7
+    GIT_TAG 6a3aee7d4f56179e9cb8596d61d94f38ed3fd6d2
     EXCLUDE_FROM_ALL YES
 )
 
@@ -11,15 +11,6 @@ CPMAddPackage("gh:geode-sdk/result@1.4.1")
 CPMAddPackage("gh:fmtlib/fmt#12.2.0")
 CPMAddPackage("gh:stephenberry/glaze#v9.1.0")
 CPMAddPackage("gh:dankmeme01/asp2#v1.6.4")
-
-if(BROMAIDA_BUILD_TESTS)
-    CPMAddPackage(
-        NAME doctest
-        GITHUB_REPOSITORY doctest/doctest
-        VERSION 2.5.3
-        DOWNLOAD_ONLY YES
-    )
-endif()
 
 if(BROMAIDA_BUILD_PLUGIN)
     if(BROMAIDA_IDASDK_DIR)

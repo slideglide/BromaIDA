@@ -27,16 +27,18 @@
 
 using namespace bromaida;
 
-static std::string to_string(CXString s) {
-    std::string out = clang_getCString(s) ? clang_getCString(s) : "";
-    clang_disposeString(s);
-    return out;
+static std::string to_string(CXString clang_string) {
+    std::string text = clang_getCString(clang_string) ? clang_getCString(clang_string) : "";
+    clang_disposeString(clang_string);
+    return text;
 }
 
 template <class F>
-static void visit(CXCursor parent, F&& f) {
+static void visit(CXCursor parent, F&& callback) {
     clang_visitChildren(
-        parent, [](CXCursor child, CXCursor, CXClientData data) { return (*static_cast<F*>(data))(child); }, &f);
+        parent,
+        [](CXCursor child, CXCursor, CXClientData callback_data) { return (*static_cast<F*>(callback_data))(child); },
+        &callback);
 }
 
 static std::string_view access_name(CX_CXXAccessSpecifier access) {
@@ -55,9 +57,9 @@ struct Index {
 };
 
 struct Unit {
-    CXTranslationUnit tu = nullptr;
+    CXTranslationUnit translation_unit = nullptr;
     ~Unit() {
-        if (tu) clang_disposeTranslationUnit(tu);
+        if (translation_unit) clang_disposeTranslationUnit(translation_unit);
     }
 };
 
@@ -73,58 +75,62 @@ struct Parsed {
 };
 
 static Parsed parse(Index const& index, Path const& file, std::vector<std::string> const& args) {
-    auto const raw =
-        asp::iter::from(args).map([](std::string const& a) { return a.c_str(); }).collect<std::vector<char const*>>();
+    auto const raw_args = asp::iter::from(args)
+                              .map([](std::string const& arg) { return arg.c_str(); })
+                              .collect<std::vector<char const*>>();
 
-    Parsed out;
+    Parsed result;
     // bodies are never needed
-    auto const options = CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_KeepGoing;
-    out.unit.tu = clang_parseTranslationUnit(
-        index.handle, file.c_str(), raw.data(), static_cast<int>(raw.size()), nullptr, 0, options);
-    if (!out.unit.tu) return out;
+    auto const parse_options = CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_KeepGoing;
+    result.unit.translation_unit = clang_parseTranslationUnit(
+        index.handle, file.c_str(), raw_args.data(), static_cast<int>(raw_args.size()), nullptr, 0, parse_options);
+    if (!result.unit.translation_unit) return result;
 
-    for (unsigned i = 0, n = clang_getNumDiagnostics(out.unit.tu); i < n; ++i) {
-        CXDiagnostic d = clang_getDiagnostic(out.unit.tu, i);
-        if (clang_getDiagnosticSeverity(d) >= CXDiagnostic_Error) {
+    for (unsigned diagnostic_index = 0, diagnostic_count = clang_getNumDiagnostics(result.unit.translation_unit);
+         diagnostic_index < diagnostic_count; ++diagnostic_index) {
+        CXDiagnostic clang_diagnostic = clang_getDiagnostic(result.unit.translation_unit, diagnostic_index);
+        if (clang_getDiagnosticSeverity(clang_diagnostic) >= CXDiagnostic_Error) {
             Diagnostic diagnostic;
-            CXFile f;
+            CXFile file_handle;
             unsigned line = 0;
-            clang_getSpellingLocation(clang_getDiagnosticLocation(d), &f, &line, nullptr, nullptr);
+            clang_getSpellingLocation(
+                clang_getDiagnosticLocation(clang_diagnostic), &file_handle, &line, nullptr, nullptr);
             diagnostic.line = line;
-            diagnostic.file = f ? to_string(clang_getFileName(f)) : "";
-            diagnostic.text = to_string(clang_formatDiagnostic(d, 0));
-            out.errors.push_back(std::move(diagnostic));
+            diagnostic.file = file_handle ? to_string(clang_getFileName(file_handle)) : "";
+            diagnostic.text = to_string(clang_formatDiagnostic(clang_diagnostic, 0));
+            result.errors.push_back(std::move(diagnostic));
         }
-        clang_disposeDiagnostic(d);
+        clang_disposeDiagnostic(clang_diagnostic);
     }
-    return out;
+    return result;
 }
 
-static std::string file_of(CXCursor c) {
-    CXFile f;
-    clang_getSpellingLocation(clang_getCursorLocation(c), &f, nullptr, nullptr, nullptr);
-    return f ? to_string(clang_getFileName(f)) : "";
+static std::string file_of(CXCursor cursor) {
+    CXFile file_handle;
+    clang_getSpellingLocation(clang_getCursorLocation(cursor), &file_handle, nullptr, nullptr, nullptr);
+    return file_handle ? to_string(clang_getFileName(file_handle)) : "";
 }
 
-static bool is_type_decl(CXCursorKind k) {
-    return k == CXCursor_ClassDecl || k == CXCursor_StructDecl || k == CXCursor_UnionDecl || k == CXCursor_EnumDecl ||
-           k == CXCursor_TypedefDecl || k == CXCursor_TypeAliasDecl;
+static bool is_type_decl(CXCursorKind kind) {
+    return kind == CXCursor_ClassDecl || kind == CXCursor_StructDecl || kind == CXCursor_UnionDecl ||
+           kind == CXCursor_EnumDecl || kind == CXCursor_TypedefDecl || kind == CXCursor_TypeAliasDecl;
 }
 
-static bool is_record(CXCursorKind k) {
-    return k == CXCursor_ClassDecl || k == CXCursor_StructDecl || k == CXCursor_UnionDecl;
+static bool is_record(CXCursorKind kind) {
+    return kind == CXCursor_ClassDecl || kind == CXCursor_StructDecl || kind == CXCursor_UnionDecl;
 }
 
-static std::optional<std::string> namespace_scoped_name(CXCursor c) {
-    std::string name = to_string(clang_getCursorSpelling(c));
+static std::optional<std::string> namespace_scoped_name(CXCursor cursor) {
+    std::string name = to_string(clang_getCursorSpelling(cursor));
     if (name.empty()) return std::nullopt;
 
     std::vector<std::string> scopes;
-    for (CXCursor p = clang_getCursorSemanticParent(c); !clang_Cursor_isNull(p); p = clang_getCursorSemanticParent(p)) {
-        auto const kind = clang_getCursorKind(p);
+    for (CXCursor parent = clang_getCursorSemanticParent(cursor); !clang_Cursor_isNull(parent);
+         parent = clang_getCursorSemanticParent(parent)) {
+        auto const kind = clang_getCursorKind(parent);
         if (kind == CXCursor_TranslationUnit) break;
         if (kind != CXCursor_Namespace) return std::nullopt;
-        auto scope = to_string(clang_getCursorSpelling(p));
+        auto scope = to_string(clang_getCursorSpelling(parent));
         if (scope.empty()) return std::nullopt;
         scopes.push_back(std::move(scope));
     }
@@ -147,49 +153,49 @@ struct IndexContext {
     asp::FunctionRef<bool(std::string const&)> keep;
 };
 
-static CXChildVisitResult index_visitor(CXCursor c, CXCursor, CXClientData data) {
-    auto& ctx = *static_cast<IndexContext*>(data);
-    auto const kind = clang_getCursorKind(c);
+static CXChildVisitResult index_visitor(CXCursor cursor, CXCursor, CXClientData client_data) {
+    auto& context = *static_cast<IndexContext*>(client_data);
+    auto const kind = clang_getCursorKind(cursor);
     if (kind == CXCursor_Namespace) return CXChildVisit_Recurse;
     if (!is_type_decl(kind)) return CXChildVisit_Continue;
 
-    auto name = namespace_scoped_name(c);
+    auto name = namespace_scoped_name(cursor);
     if (!name) return CXChildVisit_Continue;
-    auto file = file_of(c);
-    if (!ctx.keep(file)) return CXChildVisit_Continue;
+    auto file = file_of(cursor);
+    if (!context.keep(file)) return CXChildVisit_Continue;
 
-    bool const defined = clang_isCursorDefinition(c) != 0;
-    auto& existing = (*ctx.decls)[*name];
-    if (existing.name.empty() || (defined && !existing.defined)) existing = Decl{c, *name, file, defined};
+    bool const defined = clang_isCursorDefinition(cursor) != 0;
+    auto& existing = (*context.decls)[*name];
+    if (existing.name.empty() || (defined && !existing.defined)) existing = Decl{cursor, *name, file, defined};
     return CXChildVisit_Continue;
 }
 
-static Decls index_declarations(CXTranslationUnit tu, asp::FunctionRef<bool(std::string const&)> keep) {
+static Decls index_declarations(CXTranslationUnit translation_unit, asp::FunctionRef<bool(std::string const&)> keep) {
     Decls decls;
     IndexContext context{&decls, keep};
-    clang_visitChildren(clang_getTranslationUnitCursor(tu), index_visitor, &context);
+    clang_visitChildren(clang_getTranslationUnitCursor(translation_unit), index_visitor, &context);
     return decls;
 }
 
-static std::optional<std::pair<std::string, bool>> type_target(CXType t) {
+static std::optional<std::pair<std::string, bool>> type_target(CXType type) {
     bool by_value = true;
-    for (int guard = 0; guard < 16; ++guard) {
-        switch (t.kind) {
+    for (int depth_guard = 0; depth_guard < 16; ++depth_guard) {
+        switch (type.kind) {
             case CXType_Pointer:
             case CXType_LValueReference:
             case CXType_RValueReference:
                 by_value = false;
-                t = clang_getPointeeType(t);
+                type = clang_getPointeeType(type);
                 continue;
             case CXType_ConstantArray:
             case CXType_IncompleteArray:
-            case CXType_VariableArray: t = clang_getArrayElementType(t); continue;
-            case CXType_Elaborated: t = clang_Type_getNamedType(t); continue;
+            case CXType_VariableArray: type = clang_getArrayElementType(type); continue;
+            case CXType_Elaborated: type = clang_Type_getNamedType(type); continue;
             default: break;
         }
         break;
     }
-    CXCursor decl = clang_getTypeDeclaration(t);
+    CXCursor decl = clang_getTypeDeclaration(type);
     if (clang_Cursor_isNull(decl) || !is_type_decl(clang_getCursorKind(decl))) return std::nullopt;
     auto name = namespace_scoped_name(decl);
     if (!name) return std::nullopt;
@@ -202,33 +208,35 @@ struct Dependency {
 };
 
 static std::vector<Dependency> dependencies(CXCursor decl) {
-    std::vector<Dependency> out;
-    auto const add = [&](CXType t, bool soft) {
-        if (auto target = type_target(t)) out.push_back({target->first, target->second && !soft});
+    std::vector<Dependency> result;
+    auto const add = [&](CXType type, bool soft) {
+        if (auto target = type_target(type)) result.push_back({target->first, target->second && !soft});
     };
 
     auto const kind = clang_getCursorKind(decl);
     if (kind == CXCursor_TypedefDecl || kind == CXCursor_TypeAliasDecl) {
         add(clang_getTypedefDeclUnderlyingType(decl), false);
     } else if (is_record(kind)) {
-        visit(decl, [&](CXCursor c) {
-            switch (clang_getCursorKind(c)) {
+        visit(decl, [&](CXCursor child) {
+            switch (clang_getCursorKind(child)) {
                 case CXCursor_CXXBaseSpecifier:
-                case CXCursor_FieldDecl: add(clang_getCursorType(c), false); break;
-                case CXCursor_VarDecl: add(clang_getCursorType(c), true); break;
+                case CXCursor_FieldDecl: add(clang_getCursorType(child), false); break;
+                case CXCursor_VarDecl: add(clang_getCursorType(child), true); break;
                 case CXCursor_CXXMethod:
                 case CXCursor_Constructor:
                 case CXCursor_Destructor:
-                    add(clang_getCursorResultType(c), true);
-                    for (int i = 0, n = clang_Cursor_getNumArguments(c); i < n; ++i)
-                        add(clang_getCursorType(clang_Cursor_getArgument(c, static_cast<unsigned>(i))), true);
+                    add(clang_getCursorResultType(child), true);
+                    for (int argument_index = 0, argument_count = clang_Cursor_getNumArguments(child);
+                         argument_index < argument_count; ++argument_index)
+                        add(clang_getCursorType(clang_Cursor_getArgument(child, static_cast<unsigned>(argument_index))),
+                            true);
                     break;
                 default: break;
             }
             return CXChildVisit_Continue;
         });
     }
-    return out;
+    return result;
 }
 
 static constexpr auto kScaffoldingMarkers = std::to_array<std::string_view>({"geode::", "tulip::", "Geode", "GEODE"});
@@ -237,47 +245,48 @@ static bool is_geode_scaffolding(std::string const& text) {
     return asp::iter::from(kScaffoldingMarkers).any([&](std::string_view marker) { return text.contains(marker); });
 }
 
-static std::string pretty(CXCursor c, CXPrintingPolicy policy) {
-    auto text = to_string(clang_getCursorPrettyPrinted(c, policy));
+static std::string pretty(CXCursor cursor, CXPrintingPolicy policy) {
+    auto text = to_string(clang_getCursorPrettyPrinted(cursor, policy));
     text = cpp::replace_all(std::move(text), "__null", "nullptr");  // what clang makes of NULL
     return trim_end(std::move(text));
 }
 
 static std::string print_declaration(Decl const& decl) {
-    CXCursor c = decl.cursor;
-    CXPrintingPolicy policy = clang_getCursorPrintingPolicy(c);
+    CXCursor cursor = decl.cursor;
+    CXPrintingPolicy policy = clang_getCursorPrintingPolicy(cursor);
     clang_PrintingPolicy_setProperty(policy, CXPrintingPolicy_TerseOutput, 0);
     clang_PrintingPolicy_setProperty(policy, CXPrintingPolicy_IncludeTagDefinition, 1);
 
-    std::string out;
-    auto const kind = clang_getCursorKind(c);
+    std::string declaration_text;
+    auto const kind = clang_getCursorKind(cursor);
     if (!is_record(kind)) {
-        out = pretty(c, policy);
-        if (!out.ends_with(';')) out += ';';
+        declaration_text = pretty(cursor, policy);
+        if (!declaration_text.ends_with(';')) declaration_text += ';';
         clang_PrintingPolicy_dispose(policy);
-        return out;
+        return declaration_text;
     }
 
     auto const keyword = kind == CXCursor_ClassDecl ? "class" : kind == CXCursor_StructDecl ? "struct" : "union";
-    out = fmt::format("{} {}", keyword, to_string(clang_getCursorSpelling(c)));
+    declaration_text = fmt::format("{} {}", keyword, to_string(clang_getCursorSpelling(cursor)));
 
     std::vector<std::string> bases;
-    visit(c, [&](CXCursor b) {
-        if (clang_getCursorKind(b) == CXCursor_CXXBaseSpecifier) {
+    visit(cursor, [&](CXCursor base) {
+        if (clang_getCursorKind(base) == CXCursor_CXXBaseSpecifier) {
             bases.push_back(
                 fmt::format(
-                    "{} {}{}", access_name(clang_getCXXAccessSpecifier(b)), clang_isVirtualBase(b) ? "virtual " : "",
-                    to_string(clang_getTypeSpelling(clang_getCursorType(b)))));
+                    "{} {}{}", access_name(clang_getCXXAccessSpecifier(base)),
+                    clang_isVirtualBase(base) ? "virtual " : "",
+                    to_string(clang_getTypeSpelling(clang_getCursorType(base)))));
         }
         return CXChildVisit_Continue;
     });
-    if (!bases.empty()) out += fmt::format(" : {}", fmt::join(bases, ", "));
-    out += " {\n";
+    if (!bases.empty()) declaration_text += fmt::format(" : {}", fmt::join(bases, ", "));
+    declaration_text += " {\n";
 
-    visit(c, [&](CXCursor m) {
-        switch (clang_getCursorKind(m)) {
+    visit(cursor, [&](CXCursor member) {
+        switch (clang_getCursorKind(member)) {
             case CXCursor_CXXAccessSpecifier:
-                out += fmt::format("{}:\n", access_name(clang_getCXXAccessSpecifier(m)));
+                declaration_text += fmt::format("{}:\n", access_name(clang_getCXXAccessSpecifier(member)));
                 return CXChildVisit_Continue;
             case CXCursor_CXXBaseSpecifier:
             case CXCursor_FriendDecl:
@@ -285,15 +294,15 @@ static std::string print_declaration(Decl const& decl) {
             case CXCursor_UnexposedDecl: return CXChildVisit_Continue;
             default: break;
         }
-        auto text = pretty(m, policy);
+        auto text = pretty(member, policy);
         if (text.empty() || is_geode_scaffolding(text)) return CXChildVisit_Continue;
         if (!text.ends_with(';')) text += ';';
-        out += "    " + cpp::replace_all(text, "\n", "\n    ") + "\n";
+        declaration_text += "    " + cpp::replace_all(text, "\n", "\n    ") + "\n";
         return CXChildVisit_Continue;
     });
-    out += "};";
+    declaration_text += "};";
     clang_PrintingPolicy_dispose(policy);
-    return out;
+    return declaration_text;
 }
 
 struct Options {
@@ -314,7 +323,7 @@ struct Options {
 }
 
 static Options read_options(int argc, char** argv) {
-    Options o;
+    Options options;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         auto value = [&]() -> std::string {
@@ -322,86 +331,86 @@ static Options read_options(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--bindings")
-            o.bindings = Path{value()};
+            options.bindings = Path{value()};
         else if (arg == "--sdk")
-            o.sdk = Path{value()};
+            options.sdk = Path{value()};
         else if (arg == "--out")
-            o.out = Path{value()};
+            options.out = Path{value()};
         else if (arg == "--data")
-            o.data = Path{value()};
+            options.data = Path{value()};
         else if (arg == "--stubs")
-            o.stubs = Path{value()};
+            options.stubs = Path{value()};
         else if (arg == "--platform")
-            o.platform = value();
+            options.platform = value();
         else if (arg == "--install")
-            o.install = true;
+            options.install = true;
         else if (arg == "--include-dir")
-            o.include_dirs.push_back(Path{value()});
+            options.include_dirs.push_back(Path{value()});
         else if (arg == "--umbrella")
-            o.umbrella.push_back(value());
+            options.umbrella.push_back(value());
         else
             fail(fmt::format("unknown argument {}", arg));
     }
-    if (o.bindings.empty() || o.sdk.empty() || o.out.empty()) {
+    if (options.bindings.empty() || options.sdk.empty() || options.out.empty()) {
         fail(
             "usage: bromaida-sdkgen --bindings <folder> --sdk <geode>/loader/include --out <folder> "
             "[--platform android64|android32] [--install] [--include-dir <dir>]...");
     }
-    return o;
+    return options;
 }
 
-static std::vector<std::string> sdk_arguments(Options const& o, std::string const& resource_dir) {
-    std::vector<std::string> args{"-x", "c++", "-std=c++23", "-ferror-limit=0", "-resource-dir=" + resource_dir};
-    if (o.platform == "android64") {
-        args.insert(args.end(), {"-D__ANDROID__", "-DANDROID", "-D__aarch64__"});
-    } else if (o.platform == "android32") {
-        args.insert(args.end(), {"-D__ANDROID__", "-DANDROID", "-D__arm__"});
+static std::vector<std::string> sdk_arguments(Options const& options, std::string const& resource_dir) {
+    std::vector<std::string> clang_args{"-x", "c++", "-std=c++23", "-ferror-limit=0", "-resource-dir=" + resource_dir};
+    if (options.platform == "android64") {
+        clang_args.insert(clang_args.end(), {"-D__ANDROID__", "-DANDROID", "-D__aarch64__"});
+    } else if (options.platform == "android32") {
+        clang_args.insert(clang_args.end(), {"-D__ANDROID__", "-DANDROID", "-D__arm__"});
     } else {
         fail(
             fmt::format(
                 "platform '{}' is not supported yet: the SDK's Windows, macOS and iOS parts need their own stub system "
                 "headers (see tools/sdkgen/stubs). android64 and android32 work.",
-                o.platform));
+                options.platform));
     }
-    args.insert(args.end(), {"-include", "cstdint", "-include", "cstring"});
-    args.push_back("-isystem" + o.stubs.string());
-    args.push_back("-isystem" + (o.stubs / "android").string());
-    for (auto const& dir : o.include_dirs)
-        args.push_back("-isystem" + dir.string());
-    args.push_back("-I" + o.sdk.string());
-    args.push_back("-I" + (parent_dir(o.bindings) / "include").string());  // Geode/Enums.hpp
-    args.push_back("-I" + (o.sdk / "Geode/cocos/include").string());
-    return args;
+    clang_args.insert(clang_args.end(), {"-include", "cstdint", "-include", "cstring"});
+    clang_args.push_back("-isystem" + options.stubs.string());
+    clang_args.push_back("-isystem" + (options.stubs / "android").string());
+    for (auto const& dir : options.include_dirs)
+        clang_args.push_back("-isystem" + dir.string());
+    clang_args.push_back("-I" + options.sdk.string());
+    clang_args.push_back("-I" + (parent_dir(options.bindings) / "include").string());  // Geode/Enums.hpp
+    clang_args.push_back("-I" + (options.sdk / "Geode/cocos/include").string());
+    return clang_args;
 }
 
 static std::string command_output(std::string const& command) {
-    std::string out;
+    std::string output;
     if (FILE* pipe = popen(command.c_str(), "r")) {
         char buffer[512];
         while (std::fgets(buffer, sizeof buffer, pipe))
-            out += buffer;
+            output += buffer;
         pclose(pipe);
     }
-    return trim_end(std::move(out));
+    return trim_end(std::move(output));
 }
 
 static std::vector<std::string> virtual_signatures(CXCursor record) {
-    std::vector<std::string> out;
-    visit(record, [&](CXCursor m) {
-        auto kind = clang_getCursorKind(m);
-        if ((kind != CXCursor_CXXMethod && kind != CXCursor_Destructor) || !clang_CXXMethod_isVirtual(m)) {
+    std::vector<std::string> signatures;
+    visit(record, [&](CXCursor method) {
+        auto kind = clang_getCursorKind(method);
+        if ((kind != CXCursor_CXXMethod && kind != CXCursor_Destructor) || !clang_CXXMethod_isVirtual(method)) {
             return CXChildVisit_Continue;
         }
-        auto ret_text = to_string(clang_getTypeSpelling(clang_getCanonicalType(clang_getCursorResultType(m))));
-        // only primitives compare reliably: the two sources spell library types differently
-        bool const primitive = !ret_text.contains("::") && !ret_text.contains('<');
-        out.push_back(
+        auto return_text = to_string(clang_getTypeSpelling(clang_getCanonicalType(clang_getCursorResultType(method))));
+        // only primitives compare reliably
+        bool const primitive = !return_text.contains("::") && !return_text.contains('<');
+        signatures.push_back(
             fmt::format(
-                "{} {}({} args)", primitive ? ret_text : "?", to_string(clang_getCursorSpelling(m)),
-                clang_Cursor_getNumArguments(m)));
+                "{} {}({} args)", primitive ? return_text : "?", to_string(clang_getCursorSpelling(method)),
+                clang_Cursor_getNumArguments(method)));
         return CXChildVisit_Continue;
     });
-    return out;
+    return signatures;
 }
 
 int main(int argc, char** argv) {
@@ -413,10 +422,9 @@ int main(int argc, char** argv) {
     auto const out_dir = options.out;
     if (auto made = asp::fs::createDirAll(out_dir); made.isErr()) fail("cannot create the output folder");
 
-    // what the plugin would generate without a supplement
-    auto folder = load_broma_folder(options.bindings);
-    if (folder.isErr()) fail(folder.unwrapErr());
-    auto loaded = std::move(folder).unwrap();
+    auto folder_result = load_broma_folder(options.bindings);
+    if (folder_result.isErr()) fail(folder_result.unwrapErr());
+    auto broma_folder = std::move(folder_result).unwrap();
 
     auto profiles = load_profiles(options.data / "profiles");
     auto version = GdVersion::guess(options.bindings);
@@ -427,31 +435,33 @@ int main(int argc, char** argv) {
 
     auto bundle = load_bundle(options.data / "sdk" / profile->sdk);
     if (bundle.isErr()) fail(bundle.unwrapErr());
-    // what the supplement is computed against must not already contain a previous supplement
+
     constexpr std::string_view kSupplementName = "sdk_supplement.hpp";
-    std::erase_if(bundle.unwrap().manifest.headers, [&](BundleEntry const& e) { return e.file == kSupplementName; });
-    auto choice = resolve_flavor(*profile, platform, options.data / "stl");
-    if (choice.flavor.isErr()) fail(choice.flavor.unwrapErr());
-    auto const flavor = std::move(choice.flavor).unwrap();
+
+    std::erase_if(
+        bundle.unwrap().manifest.headers, [&](BundleEntry const& entry) { return entry.file == kSupplementName; });
+    auto flavor_choice = resolve_flavor(*profile, platform, options.data / "stl");
+    if (flavor_choice.flavor.isErr()) fail(flavor_choice.flavor.unwrapErr());
+    auto const flavor = std::move(flavor_choice.flavor).unwrap();
 
     std::vector<broma::Class const*> classes;
     std::vector<std::string> unavailable;
-    for (auto const& cls : loaded.root.classes) {
-        if (has_platform(cls.attributes.missing, platform)) {
-            unavailable.push_back(cls.name);
+    for (auto const& broma_class : broma_folder.root.classes) {
+        if (has_platform(broma_class.attributes.missing, platform)) {
+            unavailable.push_back(broma_class.name);
         } else {
-            classes.push_back(&cls);
+            classes.push_back(&broma_class);
         }
     }
     ClassGraph graph{classes, platform};
 
-    auto const generate = [&](Bundle const& with) {
+    auto const generate = [&](Bundle const& bundle_to_use) {
         return generate_types_header(
             CodegenInput{
                 .platform = platform,
                 .classes = classes,
                 .unavailable_classes = unavailable,
-                .bundle = with,
+                .bundle = bundle_to_use,
                 .defines = profile->defines,
                 .broma_dir = options.bindings,
                 .generator_version = "sdkgen"},
@@ -472,8 +482,9 @@ int main(int argc, char** argv) {
         "-nostdinc++",
         "-isystem" + flavor.dir.string()};
     auto baseline_parsed = parse(index, baseline_file, baseline_args);
-    if (!baseline_parsed.unit.tu) fail("libclang could not parse the baseline header");
-    auto const known = index_declarations(baseline_parsed.unit.tu, [](std::string const&) { return true; });
+    if (!baseline_parsed.unit.translation_unit) fail("libclang could not parse the baseline header");
+    auto const known =
+        index_declarations(baseline_parsed.unit.translation_unit, [](std::string const&) { return true; });
 
     std::set<std::string> wanted;
     for (auto const& name : graph.referenced_types()) {
@@ -488,14 +499,14 @@ int main(int argc, char** argv) {
     (void)asp::fs::write(umbrella_file, umbrella_text);
 
     auto sdk_parsed = parse(index, umbrella_file, sdk_arguments(options, resource_dir));
-    if (!sdk_parsed.unit.tu) fail("libclang could not parse the SDK");
+    if (!sdk_parsed.unit.translation_unit) fail("libclang could not parse the SDK");
     std::printf("SDK parsed with %zu errors\n", sdk_parsed.errors.size());
     for (std::size_t i = 0; i < sdk_parsed.errors.size() && i < 5; ++i)
         std::printf("  %s\n", sdk_parsed.errors[i].text.c_str());
 
     auto const sdk_root = options.sdk.string();
     auto const sdk_root_bindings = (parent_dir(options.bindings) / "include").string();
-    auto const sdk = index_declarations(sdk_parsed.unit.tu, [&](std::string const& file) {
+    auto const sdk = index_declarations(sdk_parsed.unit.translation_unit, [&](std::string const& file) {
         return file.starts_with(sdk_root) || file.starts_with(sdk_root_bindings);
     });
 
@@ -551,8 +562,8 @@ int main(int argc, char** argv) {
         "// Types the bindings refer to that nothing else declares, with what they need.\n\n",
         options.sdk.string(), options.platform);
     auto emit = [&](std::string const& name, std::string const& body) {
-        auto q = cpp::split_qualified(name);
-        text += cpp::wrap_namespaces(q.namespaces, body, false) + "\n";
+        auto qualified_name = cpp::split_qualified(name);
+        text += cpp::wrap_namespaces(qualified_name.namespaces, body, false) + "\n";
     };
     for (auto const& name : forward) {
         auto const& decl = sdk.at(name);
@@ -586,18 +597,18 @@ int main(int argc, char** argv) {
     }
     std::size_t stale = 0;
     for (auto const& [name, cursor] : defined_in_baseline) {
-        auto it = sdk.find(name);
-        if (it == sdk.end() || !it->second.defined) continue;
+        auto sdk_match = sdk.find(name);
+        if (sdk_match == sdk.end() || !sdk_match->second.defined) continue;
         if (graph.find(name)) continue;
-        auto a = virtual_signatures(cursor);
-        auto b = virtual_signatures(it->second.cursor);
-        if (a.empty() && b.empty()) continue;
-        if (a != b) {
+        auto bundle_virtuals = virtual_signatures(cursor);
+        auto sdk_virtuals = virtual_signatures(sdk_match->second.cursor);
+        if (bundle_virtuals.empty() && sdk_virtuals.empty()) continue;
+        if (bundle_virtuals != sdk_virtuals) {
             ++stale;
             std::printf("\nstale: %s differs from the SDK\n", name.c_str());
-            for (std::size_t i = 0; i < std::max(a.size(), b.size()); ++i) {
-                auto const left = i < a.size() ? a[i] : "(none)";
-                auto const right = i < b.size() ? b[i] : "(none)";
+            for (std::size_t i = 0; i < std::max(bundle_virtuals.size(), sdk_virtuals.size()); ++i) {
+                auto const left = i < bundle_virtuals.size() ? bundle_virtuals[i] : "(none)";
+                auto const right = i < sdk_virtuals.size() ? sdk_virtuals[i] : "(none)";
                 if (left != right)
                     std::printf("  virtual #%zu: bundle `%s`, SDK `%s`\n", i, left.c_str(), right.c_str());
             }
@@ -616,7 +627,7 @@ int main(int argc, char** argv) {
     supplement.file = std::string{kSupplementName};
     supplement.optional = true;
     auto& entries = with_supplement.manifest.headers;
-    auto after = std::ranges::find_if(entries, [](BundleEntry const& e) { return e.file == "cocos2d.hpp"; });
+    auto after = std::ranges::find_if(entries, [](BundleEntry const& entry) { return entry.file == "cocos2d.hpp"; });
     entries.insert(after == entries.end() ? entries.end() : after + 1, supplement);
 
     auto validated = generate(with_supplement);
@@ -624,7 +635,7 @@ int main(int argc, char** argv) {
     (void)asp::fs::write(validate_file, validated.text);
 
     auto validated_parsed = parse(index, validate_file, baseline_args);
-    if (!validated_parsed.unit.tu) fail("libclang could not parse the validated header");
+    if (!validated_parsed.unit.translation_unit) fail("libclang could not parse the validated header");
 
     unsigned section_start = 0;
     for (auto const [i, line] : asp::iter::enumerate(cpp::split_lines(validated.text))) {
@@ -634,17 +645,18 @@ int main(int argc, char** argv) {
         }
     }
     std::size_t section_errors = 0;
-    for (auto const& e : validated_parsed.errors) {
-        if (e.file.ends_with("validate.hpp") && e.line >= section_start) {
+    for (auto const& entry : validated_parsed.errors) {
+        if (entry.file.ends_with("validate.hpp") && entry.line >= section_start) {
             ++section_errors;
-            std::printf("  error at line %u: %s\n", e.line, e.text.c_str());
+            std::printf("  error at line %u: %s\n", entry.line, entry.text.c_str());
         }
     }
 
     std::vector<std::string> invalid;
-    visit(clang_getTranslationUnitCursor(validated_parsed.unit.tu), [&](CXCursor c) {
-        if (is_record(clang_getCursorKind(c)) && clang_isCursorDefinition(c) && clang_isInvalidDeclaration(c)) {
-            invalid.push_back(to_string(clang_getCursorSpelling(c)));
+    visit(clang_getTranslationUnitCursor(validated_parsed.unit.translation_unit), [&](CXCursor child) {
+        if (is_record(clang_getCursorKind(child)) && clang_isCursorDefinition(child) &&
+            clang_isInvalidDeclaration(child)) {
+            invalid.push_back(to_string(clang_getCursorSpelling(child)));
         }
         return CXChildVisit_Recurse;
     });

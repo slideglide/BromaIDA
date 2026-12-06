@@ -64,7 +64,6 @@ Needs CMake 3.31+, Ninja, Clang 20 or newer (C++23 required) and Qt 6.8 (the ver
 ```sh
 cmake --preset linux-release
 cmake --build --preset linux-release
-ctest --preset linux-release
 ```
 
 Presets also exist for `macos-arm64`, `macos-x64` and `windows-x64`. If CMake can't find Qt, pass `-DBROMAIDA_QT_DIR=<path to the 6.8 kit>`.

@@ -68,6 +68,8 @@ namespace bromaida {
     [[nodiscard]] std::optional<ClassSpan> find_class(std::string_view text, std::string_view class_name);
     [[nodiscard]] std::vector<StatementSpan> split_statements(std::string_view text, ClassSpan const& span);
 
+    [[nodiscard]] bool replace_free_function(std::string& text, std::size_t line, std::string_view replacement);
+
     struct ClassPatch {
         struct Replace {
             std::size_t statement;

@@ -121,7 +121,7 @@ namespace bromaida {
 
         auto where = m_class_file.find(cls.name);
         if (where == m_class_file.end()) {
-            if (m_options.only_template_classes && m_root) {
+            if (!m_options.create_missing && m_root) {
                 ++stats.classes_skipped;
                 return;
             }
@@ -206,6 +206,25 @@ namespace bromaida {
         return "TodoReturn";
     }
 
+    bool Planner::fill_bind(std::ptrdiff_t& slot, Bind found, std::string const& name) {
+        auto& stats = m_plan.stats;
+        auto const value = found.to_broma();
+        if (slot == -1 || (slot == -2 && value >= 0)) {
+            slot = value;
+            ++stats.bindings_added;
+            return true;
+        }
+        if (slot == value || slot == -2) return false;
+        if (m_prompter.overwrite_address &&
+            m_prompter.overwrite_address(name, Bind::from_broma(slot).to_string(), found.to_string())) {
+            slot = value;
+            ++stats.bindings_updated;
+            return true;
+        }
+        ++stats.mismatches_kept;
+        return false;
+    }
+
     void Planner::update_class(ExtractedClass const& cls, Path const& file, Platform platform) {
         auto& stats = m_plan.stats;
         auto* source = text_of(file);
@@ -232,6 +251,7 @@ namespace bromaida {
         for (auto const& m : cls.methods) {
             auto hit = by_key.find(statement_key(m.sig));
             if (hit == by_key.end()) {
+                if (!m_options.create_missing) continue;
                 auto field = new_field(m, linked, platform);
                 patch.additions.push_back(write_function(field.prototype, field.binds, {}, ""));
                 changed = true;
@@ -242,23 +262,8 @@ namespace bromaida {
             auto field = existing.field;
             bool edited = false;
 
-            auto& slot = offset_for(field.binds, platform);
-            auto const found = m.bind.to_broma();
-            if (!linked && (slot == -1 || (slot == -2 && found >= 0))) {
-                slot = found;
-                ++stats.bindings_added;
+            if (!linked && fill_bind(offset_for(field.binds, platform), m.bind, fmt::format("{}::{}", cls.name, m.sig.name)))
                 edited = true;
-            } else if (!linked && slot != found && slot != -2) {
-                if (m_prompter.overwrite_address && m_prompter.overwrite_address(
-                                                        fmt::format("{}::{}", cls.name, m.sig.name),
-                                                        Bind::from_broma(slot).to_string(), m.bind.to_string())) {
-                    slot = found;
-                    ++stats.bindings_updated;
-                    edited = true;
-                } else {
-                    ++stats.mismatches_kept;
-                }
-            }
 
             if (m_options.include_return_types && !m.sig.is_ctor_or_dtor() && !m.sig.ret.is_unknown_return() &&
                 TypeRef{field.prototype.ret.name}.is_unknown_return()) {
@@ -334,28 +339,59 @@ namespace bromaida {
     }
 
     void Planner::handle_free_functions(ExtractedBinary const& binary) {
-        if (binary.free_functions.empty() || m_options.default_file.empty()) return;
+        if (binary.free_functions.empty()) return;
 
-        std::set<std::string> known;
+        std::map<std::string, broma::Function const*> known;
         if (m_root) {
-            for (auto const& f : m_root->functions) {
-                known.insert(FunctionSignature::from_proto(f.prototype, binary.platform).overload_key());
-            }
+            for (auto const& f : m_root->functions)
+                known.emplace(FunctionSignature::from_proto(f.prototype, binary.platform).overload_key(), &f);
         }
 
+        struct Fill {
+            Path file;
+            std::size_t line;
+            std::string text;
+        };
+        std::vector<Fill> fills;
         std::vector<std::string> lines;
         for (auto const& fn : binary.free_functions) {
-            if (m_options.ignore.matches(fn.sig.name) || !known.insert(fn.sig.overload_key()).second) continue;
-            if (m_options.only_template_classes && m_root) continue;
+            if (m_options.ignore.matches(fn.sig.name)) continue;
+            auto const key = fn.sig.overload_key();
+
+            if (auto it = known.find(key); it != known.end()) {
+                if (!it->second) continue;
+                auto const& existing = *it->second;
+                auto filled = existing;
+                if (!fill_bind(offset_for(filled.binds, binary.platform), fn.bind, fn.sig.name)) continue;
+                fills.push_back({Path{existing.source}, existing.line, write_free_function(filled)});
+                continue;
+            }
+            // Broma free functions are plain identifiers, so a qualified name has nowhere to go.
+            if (fn.sig.name.contains("::") || (!m_options.create_missing && m_root) || m_options.default_file.empty())
+                continue;
+
             broma::Function out;
             out.prototype = to_proto(fn.sig, return_type_for(fn.sig), m_options.include_param_names);
             offset_for(out.binds, binary.platform) = fn.bind.to_broma();
+            known.emplace(key, nullptr);
             lines.push_back(write_free_function(out));
             ++m_plan.stats.methods_created;
             ++m_plan.stats.bindings_created;
         }
-        if (lines.empty()) return;
 
+        // Bottom-up so earlier line numbers stay valid after each edit.
+        std::ranges::sort(fills, [](Fill const& a, Fill const& b) { return a.line > b.line; });
+        for (auto const& fill : fills) {
+            auto* target = text_of(fill.file);
+            if (!target) continue;
+            if (replace_free_function(*target, fill.line, fill.text))
+                commit(fill.file);
+            else
+                m_plan.stats.warnings.push_back(
+                    fmt::format("couldn't update the free function at {}:{}", fill.file.string(), fill.line));
+        }
+
+        if (lines.empty()) return;
         auto* target = text_of(m_options.default_file);
         if (!target) return;
         auto& text = *target;

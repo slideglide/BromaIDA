@@ -145,10 +145,14 @@ namespace bromaida {
         }
         auto const own_links = inherited ? attrs.links & ~inherited->links : attrs.links;
         auto const own_missing = inherited ? attrs.missing & ~inherited->missing : attrs.missing;
+        auto const own_unhookable = inherited ? attrs.unhookable & ~inherited->unhookable : attrs.unhookable;
         if (own_links != broma::Platform::None)
             out += fmt::format("{}[[link({})]]\n", indent, platform_list(own_links));
         if (own_missing != broma::Platform::None) {
             out += fmt::format("{}[[missing({})]]\n", indent, platform_list(own_missing));
+        }
+        if (own_unhookable != broma::Platform::None) {
+            out += fmt::format("{}[[unhookable({})]]\n", indent, platform_list(own_unhookable));
         }
         std::vector<std::string> depends;
         for (auto const& dep : attrs.depends) {
@@ -380,6 +384,26 @@ namespace bromaida {
         auto const start = line_start(text, pos);
         auto const indent = text.substr(start, pos - start);
         return indent.find_first_not_of(" \t") == std::string_view::npos ? indent : std::string_view{};
+    }
+
+    bool replace_free_function(std::string& text, std::size_t line, std::string_view replacement) {
+        if (line == 0) return false;
+        std::size_t begin = 0;
+        for (std::size_t n = 1; n < line; ++n) {
+            begin = text.find('\n', begin);
+            if (begin == std::string::npos) return false;
+            ++begin;
+        }
+        std::size_t end = std::string::npos;
+        bool body = false;
+        scan_code(text, begin, [&](std::size_t i, char c) {
+            if (c == '{') body = true;
+            if (c == ';') end = i + 1;
+            return c != ';' && !body;
+        });
+        if (body || end == std::string::npos) return false;
+        text.replace(begin, end - begin, replacement);
+        return true;
     }
 
     std::optional<std::string> patch_class(

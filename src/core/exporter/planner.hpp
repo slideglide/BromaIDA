@@ -32,6 +32,7 @@ namespace bromaida {
         broma::FunctionBindField new_field(ExtractedMethod const& m, bool linked, Platform platform);
         bool links_by_symbol(ExtractedClass const& cls, Platform platform) const;
         std::string return_type_for(FunctionSignature const& sig) const;
+        bool fill_bind(std::ptrdiff_t& slot, Bind found, std::string const& name);
         void update_class(ExtractedClass const& cls, Path const& file, Platform platform);
         broma::Class const* find_in_root(std::string_view name) const;
         void warn_if_virtual_order_differs(ExtractedClass const& cls, std::vector<ParsedStatement> const& statements);

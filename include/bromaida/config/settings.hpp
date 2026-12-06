@@ -19,7 +19,7 @@ namespace bromaida {
 
         bool export_return_types = false;
         bool export_args_names = false;
-        bool export_only_template_classes = false;
+        bool export_create_missing = false;
 
         bool import_types = true;
         bool set_default_parser_args = true;

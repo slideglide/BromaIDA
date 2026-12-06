@@ -43,9 +43,11 @@ namespace bromaida {
          "If function argument names should be exported.\n"
          "If enabled, only names that don't match \"a[0-9]+\" and \"p[0-9]+\" are exported.",
          SettingGroup::Exporter, &Settings::export_args_names},
-        {"export_only_template_classes", "Only Export Classes Found In The Template",
-         "Classes that don't exist in the selected .bro file (or anything it includes) are skipped.",
-         SettingGroup::Exporter, &Settings::export_only_template_classes},
+        {"export_create_missing", "Create Missing Classes And Functions",
+         "If disabled, only addresses are filled in for functions that already exist in the selected .bro file "
+         "(or anything it includes).\n"
+         "If enabled, classes, methods and free functions the .bro file lacks are added too.",
+         SettingGroup::Exporter, &Settings::export_create_missing},
         {"ignore_unmarked_functions", "Ignore Unmarked Functions",
          "Ignore addresses that IDA has not marked as a function.\n"
          "If enabled, BromaIDA skips the binding and will not mark the address as a function.",

@@ -1,4 +1,4 @@
-//   bromaida-layoutcheck --version 2.2091 --platform android64 --sizes tests/data/sizes/2.2091-android64.txt
+//   bromaida-layoutcheck --version 2.2091 --platform android64 --sizes <file>
 //                        [--bindings <folder>] [--data <folder>] `--instantiate <file> --stl <flavor> --platform <p>`
 #include <clang-c/Index.h>
 
@@ -25,10 +25,10 @@ static constexpr int kSkipped = 77;
     std::exit(1);
 }
 
-static std::string to_string(CXString s) {
-    std::string out = clang_getCString(s) ? clang_getCString(s) : "";
-    clang_disposeString(s);
-    return out;
+static std::string to_string(CXString clang_string) {
+    std::string text = clang_getCString(clang_string) ? clang_getCString(clang_string) : "";
+    clang_disposeString(clang_string);
+    return text;
 }
 
 static std::string target_of(Platform platform) {
@@ -54,7 +54,7 @@ struct Options {
 };
 
 static Options read_options(int argc, char** argv) {
-    Options o;
+    Options options;
     for (int i = 1; i < argc; ++i) {
         std::string_view const arg = argv[i];
         auto value = [&]() -> std::string {
@@ -62,47 +62,47 @@ static Options read_options(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--version")
-            o.version = value();
+            options.version = value();
         else if (arg == "--platform")
-            o.platform = value();
+            options.platform = value();
         else if (arg == "--sizes")
-            o.sizes = Path{value()};
+            options.sizes = Path{value()};
         else if (arg == "--bindings")
-            o.bindings = Path{value()};
+            options.bindings = Path{value()};
         else if (arg == "--data")
-            o.data = Path{value()};
+            options.data = Path{value()};
         else if (arg == "--instantiate")
-            o.instantiate = Path{value()};
+            options.instantiate = Path{value()};
         else if (arg == "--stl")
-            o.stl = value();
+            options.stl = value();
         else
             fail(fmt::format("unknown option {}", arg));
     }
-    if (!o.instantiate.string().empty()) return o;
-    if (o.platform.empty() || o.sizes.string().empty()) fail("--platform and --sizes are required");
-    if (o.bindings.string().empty()) {
-        char const* const root = std::getenv("BROMAIDA_TEST_BINDINGS");
-        if (root == nullptr || o.version.empty()) {
+    if (!options.instantiate.string().empty()) return options;
+    if (options.platform.empty() || options.sizes.string().empty()) fail("--platform and --sizes are required");
+    if (options.bindings.string().empty()) {
+        char const* const bindings_root = std::getenv("BROMAIDA_TEST_BINDINGS");
+        if (bindings_root == nullptr || options.version.empty()) {
             fmt::println("skipped: set BROMAIDA_TEST_BINDINGS (and give --version) or pass --bindings");
             std::exit(kSkipped);
         }
-        o.bindings = Path{root} / o.version;
+        options.bindings = Path{bindings_root} / options.version;
     }
-    return o;
+    return options;
 }
 
-static CXChildVisitResult collect(CXCursor cursor, CXCursor, CXClientData data) {
-    auto& sizes = *static_cast<std::map<std::string, long long>*>(data);
-    auto const kind = clang_getCursorKind(cursor);
-    if (kind == CXCursor_Namespace) return CXChildVisit_Recurse;
-    if ((kind == CXCursor_ClassDecl || kind == CXCursor_StructDecl) && clang_isCursorDefinition(cursor)) {
+static CXChildVisitResult collect(CXCursor cursor, CXCursor, CXClientData client_data) {
+    auto& sizes_by_name = *static_cast<std::map<std::string, long long>*>(client_data);
+    auto const cursor_kind = clang_getCursorKind(cursor);
+    if (cursor_kind == CXCursor_Namespace) return CXChildVisit_Recurse;
+    if ((cursor_kind == CXCursor_ClassDecl || cursor_kind == CXCursor_StructDecl) && clang_isCursorDefinition(cursor)) {
         std::string name = to_string(clang_getCursorSpelling(cursor));
         for (auto parent = clang_getCursorSemanticParent(cursor); clang_getCursorKind(parent) == CXCursor_Namespace;
              parent = clang_getCursorSemanticParent(parent)) {
             name = to_string(clang_getCursorSpelling(parent)) + "::" + name;
         }
-        auto const size = clang_Type_getSizeOf(clang_getCursorType(cursor));
-        if (size >= 0) sizes.emplace(std::move(name), size);
+        auto const byte_size = clang_Type_getSizeOf(clang_getCursorType(cursor));
+        if (byte_size >= 0) sizes_by_name.emplace(std::move(name), byte_size);
     }
     return CXChildVisit_Continue;
 }
@@ -111,31 +111,33 @@ static int instantiate(Options const& options, Platform platform) {
     if (options.stl.empty()) fail("--instantiate needs --stl <flavor>");
     auto const triple = target_of(platform);
     auto const stl_dir = (options.data / "stl" / options.stl).string();
-    std::vector<std::string> args{"-x",        "c++",         "-std=c++17", "-target", triple,           "-nostdlib",
-                                  "-nostdinc", "-nostdinc++", "-isystem",   stl_dir,   "-ferror-limit=0"};
-    std::vector<char const*> raw;
-    for (auto const& a : args)
-        raw.push_back(a.c_str());
+    std::vector<std::string> clang_args{"-x",       "c++",       "-std=c++17",     "-target",
+                                        triple,     "-nostdlib", "-nostdinc",      "-nostdinc++",
+                                        "-isystem", stl_dir,     "-ferror-limit=0"};
+    std::vector<char const*> raw_args;
+    for (auto const& arg : clang_args)
+        raw_args.push_back(arg.c_str());
 
-    CXIndex index = clang_createIndex(0, 0);
-    CXTranslationUnit tu = nullptr;
-    auto const status = clang_parseTranslationUnit2(
-        index, options.instantiate.c_str(), raw.data(), static_cast<int>(raw.size()), nullptr, 0,
-        CXTranslationUnit_KeepGoing, &tu);
-    if (status != CXError_Success || !tu) fail("libclang could not parse the file");
+    CXIndex clang_index = clang_createIndex(0, 0);
+    CXTranslationUnit translation_unit = nullptr;
+    auto const parse_status = clang_parseTranslationUnit2(
+        clang_index, options.instantiate.c_str(), raw_args.data(), static_cast<int>(raw_args.size()), nullptr, 0,
+        CXTranslationUnit_KeepGoing, &translation_unit);
+    if (parse_status != CXError_Success || !translation_unit) fail("libclang could not parse the file");
 
-    unsigned errors = 0;
-    for (unsigned i = 0, n = clang_getNumDiagnostics(tu); i < n; ++i) {
-        CXDiagnostic d = clang_getDiagnostic(tu, i);
-        if (clang_getDiagnosticSeverity(d) >= CXDiagnostic_Error) {
-            if (errors++ < 8) fmt::println("  {}", to_string(clang_formatDiagnostic(d, 0)));
+    unsigned error_count = 0;
+    for (unsigned diagnostic_index = 0, diagnostic_count = clang_getNumDiagnostics(translation_unit);
+         diagnostic_index < diagnostic_count; ++diagnostic_index) {
+        CXDiagnostic diagnostic = clang_getDiagnostic(translation_unit, diagnostic_index);
+        if (clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
+            if (error_count++ < 8) fmt::println("  {}", to_string(clang_formatDiagnostic(diagnostic, 0)));
         }
-        clang_disposeDiagnostic(d);
+        clang_disposeDiagnostic(diagnostic);
     }
-    clang_disposeTranslationUnit(tu);
-    clang_disposeIndex(index);
-    fmt::println("STL flavor {} ({}): {} error(s) instantiating the stand-ins", options.stl, triple, errors);
-    return errors == 0 ? 0 : 1;
+    clang_disposeTranslationUnit(translation_unit);
+    clang_disposeIndex(clang_index);
+    fmt::println("STL flavor {} ({}): {} error(s) instantiating the stand-ins", options.stl, triple, error_count);
+    return error_count == 0 ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
@@ -144,9 +146,9 @@ int main(int argc, char** argv) {
     if (!platform) fail(fmt::format("unknown platform '{}'", options.platform));
     if (!options.instantiate.string().empty()) return instantiate(options, *platform);
 
-    auto folder = load_broma_folder(options.bindings);
-    if (folder.isErr()) fail(folder.unwrapErr());
-    auto loaded = std::move(folder).unwrap();
+    auto folder_result = load_broma_folder(options.bindings);
+    if (folder_result.isErr()) fail(folder_result.unwrapErr());
+    auto broma_folder = std::move(folder_result).unwrap();
 
     auto profiles = load_profiles(options.data / "profiles");
     auto version = GdVersion::guess(options.bindings);
@@ -154,17 +156,17 @@ int main(int argc, char** argv) {
     if (!profile) fail("no profile for these bindings");
     auto bundle = load_bundle(options.data / "sdk" / profile->sdk);
     if (bundle.isErr()) fail(bundle.unwrapErr());
-    auto choice = resolve_flavor(*profile, *platform, options.data / "stl");
-    if (choice.flavor.isErr()) fail(choice.flavor.unwrapErr());
-    auto const flavor = std::move(choice.flavor).unwrap();
+    auto flavor_choice = resolve_flavor(*profile, *platform, options.data / "stl");
+    if (flavor_choice.flavor.isErr()) fail(flavor_choice.flavor.unwrapErr());
+    auto const flavor = std::move(flavor_choice.flavor).unwrap();
 
     std::vector<broma::Class const*> classes;
     std::vector<std::string> unavailable;
-    for (auto const& cls : loaded.root.classes) {
-        if (has_platform(cls.attributes.missing, *platform))
-            unavailable.push_back(cls.name);
+    for (auto const& broma_class : broma_folder.root.classes) {
+        if (has_platform(broma_class.attributes.missing, *platform))
+            unavailable.push_back(broma_class.name);
         else
-            classes.push_back(&cls);
+            classes.push_back(&broma_class);
     }
     ClassGraph graph{classes, *platform};
     auto header = generate_types_header(
@@ -184,50 +186,53 @@ int main(int argc, char** argv) {
 
     auto const triple = target_of(*platform);
     auto const stl_dir = (options.data / "stl" / flavor.manifest.name).string();
-    std::vector<std::string> args{"-x",        "c++",         "-std=c++17", "-target", triple,
-                                  "-nostdinc", "-nostdinc++", "-isystem",   stl_dir,   "-ferror-limit=0"};
-    std::vector<char const*> raw;
-    for (auto const& a : args)
-        raw.push_back(a.c_str());
+    std::vector<std::string> clang_args{"-x",        "c++",         "-std=c++17", "-target", triple,
+                                        "-nostdinc", "-nostdinc++", "-isystem",   stl_dir,   "-ferror-limit=0"};
+    std::vector<char const*> raw_args;
+    for (auto const& arg : clang_args)
+        raw_args.push_back(arg.c_str());
 
-    CXIndex index = clang_createIndex(0, 0);
-    CXTranslationUnit tu = nullptr;
-    auto const error = clang_parseTranslationUnit2(
-        index, header_file.c_str(), raw.data(), static_cast<int>(raw.size()), nullptr, 0,
-        CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_KeepGoing, &tu);
-    if (error != CXError_Success || !tu) fail("libclang could not parse the generated header");
+    CXIndex clang_index = clang_createIndex(0, 0);
+    CXTranslationUnit translation_unit = nullptr;
+    auto const parse_status = clang_parseTranslationUnit2(
+        clang_index, header_file.c_str(), raw_args.data(), static_cast<int>(raw_args.size()), nullptr, 0,
+        CXTranslationUnit_SkipFunctionBodies | CXTranslationUnit_KeepGoing, &translation_unit);
+    if (parse_status != CXError_Success || !translation_unit) fail("libclang could not parse the generated header");
 
-    std::map<std::string, long long> sizes;
-    clang_visitChildren(clang_getTranslationUnitCursor(tu), collect, &sizes);
+    std::map<std::string, long long> generated_sizes;
+    clang_visitChildren(clang_getTranslationUnitCursor(translation_unit), collect, &generated_sizes);
 
-    auto text = asp::fs::readToString(options.sizes);
-    if (text.isErr()) fail(fmt::format("cannot read {}", options.sizes.string()));
-    std::size_t checked = 0, wrong = 0, absent = 0;
-    std::string content = text.unwrap();
-    for (std::size_t pos = 0; pos < content.size();) {
-        auto end = content.find('\n', pos);
-        auto line = content.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-        pos = end == std::string::npos ? content.size() : end + 1;
+    auto sizes_text = asp::fs::readToString(options.sizes);
+    if (sizes_text.isErr()) fail(fmt::format("cannot read {}", options.sizes.string()));
+    std::size_t checked_count = 0, wrong_count = 0, absent_count = 0;
+    std::string sizes_content = sizes_text.unwrap();
+    for (std::size_t line_start = 0; line_start < sizes_content.size();) {
+        auto line_end = sizes_content.find('\n', line_start);
+        auto line =
+            sizes_content.substr(line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start);
+        line_start = line_end == std::string::npos ? sizes_content.size() : line_end + 1;
         if (line.empty() || line.front() == '#') continue;
-        auto const space = line.find(' ');
-        if (space == std::string::npos) continue;
-        auto const name = line.substr(0, space);
-        auto const expected = std::strtoll(line.c_str() + space + 1, nullptr, 10);
-        ++checked;
-        auto it = sizes.find(name);
-        if (it == sizes.end()) {
-            ++absent;
-            fmt::println("  {}: not in the generated header (the game allocates {} bytes)", name, expected);
-        } else if (it->second != expected) {
-            ++wrong;
-            fmt::println("  {}: the header lays it out as {} bytes, the game allocates {}", name, it->second, expected);
+        auto const space_index = line.find(' ');
+        if (space_index == std::string::npos) continue;
+        auto const class_name = line.substr(0, space_index);
+        auto const expected_size = std::strtoll(line.c_str() + space_index + 1, nullptr, 10);
+        ++checked_count;
+        auto found = generated_sizes.find(class_name);
+        if (found == generated_sizes.end()) {
+            ++absent_count;
+            fmt::println("  {}: not in the generated header (the game allocates {} bytes)", class_name, expected_size);
+        } else if (found->second != expected_size) {
+            ++wrong_count;
+            fmt::println(
+                "  {}: the header lays it out as {} bytes, the game allocates {}", class_name, found->second,
+                expected_size);
         }
     }
-    clang_disposeTranslationUnit(tu);
-    clang_disposeIndex(index);
+    clang_disposeTranslationUnit(translation_unit);
+    clang_disposeIndex(clang_index);
 
     fmt::println(
         "{} {} ({}, STL flavor {}): {} of {} sizes match the real binary", options.version, options.platform, triple,
-        flavor.manifest.name, checked - wrong - absent, checked);
-    return wrong + absent == 0 ? 0 : 1;
+        flavor.manifest.name, checked_count - wrong_count - absent_count, checked_count);
+    return wrong_count + absent_count == 0 ? 0 : 1;
 }

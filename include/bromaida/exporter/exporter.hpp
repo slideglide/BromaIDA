@@ -26,7 +26,7 @@ namespace bromaida {
         Platform platform = Platform::Windows;
         bool include_return_types = false;
         bool include_param_names = false;
-        bool only_template_classes = false;
+        bool create_missing = false;
         bool mark_link = true;
         IgnoreRules ignore;
 
