@@ -38,7 +38,7 @@ namespace bromaida::stl {
 
     static std::string instantiate(std::string pattern, std::vector<std::string> const& args) {
         for (auto const& [i, arg] : asp::iter::enumerate(args))
-            pattern = cpp::replace_all(std::move(pattern), "{" + std::to_string(i) + "}", arg);
+            pattern = cpp::replace_all(std::move(pattern), "{" + fmt::to_string(i) + "}", arg);
         return pattern;
     }
 
